@@ -43,8 +43,8 @@ concurrency:
 jobs:
   testflight:
     # Forks have no signing identity and must not run this, even if they somehow held the secrets.
-    if: github.repository == 'nightscout/AndroidAPS'
-    runs-on: macos-latest
+    if: github.repository == 'RSC-RJCgit/AndroidAPS-kmp-aisf321'
+    runs-on: [self-hosted, macOS, silicon]
     timeout-minutes: 90
 
     strategy:
