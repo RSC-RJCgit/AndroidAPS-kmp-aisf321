@@ -46,6 +46,14 @@ on:
         description: Also build AAPSClient (Client1), about 3 hours more
         type: boolean
         default: false
+      source_repo:
+        description: Repo to build the code from
+        type: string
+        default: RSC-RJCgit/AndroidAPS-aisf320
+      source_ref:
+        description: Branch to build the code from
+        type: string
+        default: merge-dev402-trial-20261208
   push:
     tags:
       - 'ios-testflight-*'
@@ -91,6 +99,10 @@ jobs:
           # The About dialog's build stamp comes from `git describe`; a depth 1 clone has no tags to
           # describe against.
           fetch-depth: 0
+          # Manual runs build the code from source_repo/source_ref (by default the newest aisf320 branch);
+          # this repo keeps the workflow, the secrets and the testflight environment.
+          repository: ${{ inputs.source_repo || github.repository }}
+          ref: ${{ inputs.source_ref || github.ref }}
 
       # First, before the tests and the Kotlin/Native build, because everything after this needs the
       # credentials and none of it says so. The first run of this workflow spent 114 minutes building
