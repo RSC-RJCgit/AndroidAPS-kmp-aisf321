@@ -67,7 +67,7 @@ jobs:
     # 2026-11-05, per explicit request: the Intel runner, 4 cores and 14 GB (free, like macos-latest). macos-latest has 3 cores and
     # 7 GB, too little for the Release framework link: run 41998384938 died in it with "Java heap space" (DevirtualizationAnalysis),
     # and runs that got through spent about 2.5 hours there, short of memory. Kotlin/Native builds the iPhone framework on Intel too.
-    runs-on: macos-15-intel
+    runs-on: [self-hosted, macOS, silicon]
     # 2026-10-10: was 90. The first run on RSC-RJCgit/AndroidAPS-kmp-aisf321 passed its tests in about 30 minutes, then the Archive step
     # (the Kotlin/Native device build) was still compiling when the 90 minute limit cancelled it, 65 minutes in.
     timeout-minutes: 360   # the hosted-runner maximum; see the note above
@@ -190,14 +190,14 @@ jobs:
       # 2026-11-05, per explicit request: Apple only takes uploads built with the iOS 26 SDK (Xcode 26). The Intel image defaults to an
       # older Xcode (run 42009728362: "built with the iOS 18.5 SDK", both uploads refused), with Xcode 26 installed beside it. Picks
       # the newest non-beta Xcode 26 and stops here, before the long build, if there is none.
-      - name: Use the newest Xcode 26
+      - name: Use the Xcode on this Mac (self-hosted)
         run: |
-          XCODE=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -vi beta | sort -V | tail -1)
+          XCODE=$(xcode-select -p | sed 's#/Contents/Developer$##')
           if [ -z "$XCODE" ]; then
             echo "::error::No Xcode 26 on this runner. Installed: $(ls -d /Applications/Xcode*.app 2>/dev/null | tr '\n' ' ')"
             exit 1
           fi
-          sudo xcode-select -s "$XCODE/Contents/Developer"
+          echo "Using $XCODE (no sudo on the self-hosted runner)"
           xcodebuild -version
           xcodebuild -showsdks | grep -i iphoneos
 
