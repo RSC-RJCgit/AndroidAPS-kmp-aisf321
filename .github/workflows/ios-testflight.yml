@@ -239,9 +239,9 @@ jobs:
       - name: Fit Gradle to the runner's memory
         run: |
           mkdir -p ~/.gradle
-          cat >> ~/.gradle/gradle.properties <<'PROPS'
-          org.gradle.jvmargs=-Xmx10g -XX:+UseParallelGC -Xss4m
-          org.gradle.workers.max=4
+          cat > ~/.gradle/gradle.properties <<'PROPS'
+          org.gradle.jvmargs=-Xmx16g -XX:+UseParallelGC -Xss4m
+          org.gradle.workers.max=8
           kotlin.compiler.execution.strategy=in-process
           PROPS
           echo "Runner: $(sysctl -n hw.ncpu) cores, $(( $(sysctl -n hw.memsize) / 1073741824 )) GB"
