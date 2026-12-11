@@ -307,7 +307,7 @@ jobs:
           P12: ${{ secrets.IOS_DISTRIBUTION_P12 }}
           P12_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
         run: |
-          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          trap 'echo "::error::Certificate import failed at line $LINENO: $BASH_COMMAND"' ERR; KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
           KEYCHAIN_PASSWORD="$(uuidgen)"
           printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/distribution.p12"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
