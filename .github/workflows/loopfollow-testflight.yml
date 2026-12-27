@@ -1,0 +1,223 @@
+# Builds LoopFollow and sends it to TestFlight.
+#
+# This repo keeps the workflow, the secrets and the `testflight` environment; the code comes from
+# `source_repo`/`source_ref`, the same arrangement `ios-testflight.yml` uses for AAPS. LoopFollow
+# itself needs nothing added to it.
+#
+# ## Why here and not in the LoopFollow fork
+#
+# LoopFollow ships its own "browser build" workflows, which want fastlane match, a Match-Secrets
+# repo, a personal access token, and a runner labelled `xcode-27`. The fork has no such runner, and
+# upstream's own runs of that workflow have failed every time since 2026-05-31. This runner is
+# registered to this repo only, so a workflow in the fork could never reach it.
+#
+# ## Why it runs here rather than on the Intel Mac
+#
+# Apple requires the iOS 27 SDK for every upload from April 2027, and Xcode 27 needs Apple silicon.
+# After that date the Intel Mac cannot upload at all. This runner can.
+#
+# ## Triggers
+#
+# A button press only. Every upload takes a build number and lands in front of the testers on its own
+# 90 day clock, so a branch push is the wrong signal.
+name: LoopFollow TestFlight
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: Repo to build the code from
+        type: string
+        default: RSC-RJCgit/LoopFollow
+      source_ref:
+        description: Branch to build the code from
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  # Two uploads racing would take the same build number from the clock and the second would be
+  # rejected. Never cancel a run in progress - it may already have uploaded.
+  group: loopfollow-testflight
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    # Forks have no signing identity and must not run this, even if they somehow held the secrets.
+    if: github.repository == 'RSC-RJCgit/AndroidAPS-kmp-aisf321'
+    runs-on: [self-hosted, macOS, silicon]
+    timeout-minutes: 60
+    environment: testflight
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_ref }}
+          # CocoaPods is not needed: Pods/, including the ShareClient source, is committed upstream.
+          # Checked 2026-12-27 - a Mac with no `pod` at all archives this project.
+          fetch-depth: 1
+
+      # Fail with a readable message rather than inside xcodebuild, where an empty -authenticationKeyID
+      # is a usage error ("exit code 64") that says nothing about a missing secret.
+      - name: Check the secrets are present
+        env:
+          KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          P12: ${{ secrets.IOS_DISTRIBUTION_P12 }}
+          P12_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
+        run: |
+          missing=""
+          [ -n "$KEY" ]           || missing="$missing APP_STORE_CONNECT_PRIVATE_KEY"
+          [ -n "$KEY_ID" ]        || missing="$missing APP_STORE_CONNECT_KEY_ID"
+          [ -n "$ISSUER_ID" ]     || missing="$missing APP_STORE_CONNECT_ISSUER_ID"
+          [ -n "$APPLE_TEAM_ID" ] || missing="$missing APPLE_TEAM_ID"
+          [ -n "$P12" ]           || missing="$missing IOS_DISTRIBUTION_P12"
+          [ -n "$P12_PASSWORD" ]  || missing="$missing IOS_DISTRIBUTION_P12_PASSWORD"
+          [ -z "$missing" ] || { echo "::error::Missing secrets:$missing"; exit 1; }
+
+      # The marketing version follows the project, so a LoopFollow release bump needs no change here.
+      # The build number comes from the clock: App Store Connect only asks that it increases within one
+      # marketing version, and a UTC minute stamp always does.
+      - name: Work out the version and the build number
+        id: version
+        run: |
+          MARKETING="$(sed -n 's/^LOOP_FOLLOW_MARKETING_VERSION *= *//p' Config.xcconfig | tr -d ' \r')"
+          [ -n "$MARKETING" ] || { echo "::error::No LOOP_FOLLOW_MARKETING_VERSION in Config.xcconfig"; exit 1; }
+          echo "marketing=$MARKETING" >> "$GITHUB_OUTPUT"
+          echo "build=$(date -u +%Y%m%d%H%M)" >> "$GITHUB_OUTPUT"
+          echo "Building $MARKETING ($(date -u +%Y%m%d%H%M))"
+
+      - name: Write the App Store Connect key
+        env:
+          KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/keys"
+          printf '%s' "$KEY" > "$RUNNER_TEMP/keys/AuthKey_${KEY_ID}.p8"
+          chmod 600 "$RUNNER_TEMP/keys/AuthKey_${KEY_ID}.p8"
+
+      # The one distribution certificate, into a keychain that only lives for this run. The export step
+      # signs with it and only fetches provisioning profiles, which have no limit. Without it Xcode made
+      # a new certificate on every run and hit the certificate limit.
+      - name: Import the distribution certificate
+        id: signing_setup
+        env:
+          P12: ${{ secrets.IOS_DISTRIBUTION_P12 }}
+          P12_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
+        run: |
+          trap 'echo "::error::Certificate import failed at line $LINENO: $BASH_COMMAND"' ERR
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/distribution.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          for g in G3 G6; do
+            curl -fsSL "https://www.apple.com/certificateauthority/AppleWWDRCA$g.cer" -o "$RUNNER_TEMP/wwdr$g.cer" \
+              && security import "$RUNNER_TEMP/wwdr$g.cer" -k "$KEYCHAIN" -t cert -f x509 || true
+          done
+          security import "$RUNNER_TEMP/distribution.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -A -t cert -f pkcs12
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$KEYCHAIN" | grep -q "Apple Distribution" || {
+            echo "::error::No 'Apple Distribution' identity in IOS_DISTRIBUTION_P12. Check the file and its password."
+            exit 1
+          }
+
+      # MARKETING_VERSION must be on the command line (2026-12-27). LoopFollowNotificationService and
+      # LoopFollowLAExtensionExtension use GENERATE_INFOPLIST_FILE = YES with a self-referential
+      # MARKETING_VERSION = "$(MARKETING_VERSION)", while Config.xcconfig defines
+      # LOOP_FOLLOW_MARKETING_VERSION instead. The key is then left out of their Info.plist and Apple
+      # rejects the upload with "missing CFBundleShortVersionString". A device install never shows this,
+      # because only the upload checks it.
+      #
+      # The archive is NOT signed: signing it needs a development certificate, and a blank runner makes a
+      # new one every run. The export step below signs once, with the distribution certificate.
+      - name: Archive LoopFollow
+        id: archive
+        if: ${{ !cancelled() && steps.signing_setup.outcome == 'success' }}
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -o pipefail
+          xcodebuild -workspace LoopFollow.xcworkspace \
+            -scheme LoopFollow \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/LoopFollow.xcarchive" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            MARKETING_VERSION="${{ steps.version.outputs.marketing }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            archive | tee archive-LoopFollow.log
+
+      # Every bundle must carry CFBundleShortVersionString, not only the app: the watch app, the watch
+      # widgets and both extensions. Checking here names the offender, where Apple's own message arrives
+      # after a full upload attempt.
+      - name: Check every bundle has a version
+        if: ${{ !cancelled() && steps.archive.outcome == 'success' }}
+        run: |
+          bad=""
+          while IFS= read -r plist; do
+            bundle="$(dirname "$plist")"
+            case "$bundle" in *.app|*.appex) ;; *) continue ;; esac
+            /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist" >/dev/null 2>&1 \
+              || bad="$bad $(basename "$bundle")"
+          done < <(find "$RUNNER_TEMP/LoopFollow.xcarchive/Products/Applications" -name Info.plist)
+          [ -z "$bad" ] || { echo "::error::No CFBundleShortVersionString in:$bad"; exit 1; }
+
+      - name: Export and upload to TestFlight
+        if: ${{ !cancelled() && steps.archive.outcome == 'success' }}
+        env:
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -o pipefail
+          # `destination: upload` makes this step do the upload itself, so no separate altool call.
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>${APPLE_TEAM_ID}</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/LoopFollow.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export-LoopFollow" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/keys/AuthKey_${KEY_ID}.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER_ID" | tee export-LoopFollow.log
+
+      - name: Keep the logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: loopfollow-testflight-logs
+          path: "*.log"
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # The keychain outlives the job otherwise: it is a file in RUNNER_TEMP and a search list entry on a
+      # machine that keeps its state between runs.
+      - name: Remove the signing keychain
+        if: ${{ always() }}
+        run: |
+          security list-keychains -d user -s $(security list-keychains -d user | tr -d '"' | grep -v signing.keychain-db) || true
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/distribution.p12" "$RUNNER_TEMP/keys/"*.p8 || true
